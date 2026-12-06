@@ -1,1 +1,268 @@
-// init
+/****************************************************************************
+ *  Filipe Ihancis Teixeira (filipeihancist@gmail.com)
+ *  LiteWIFI - Stack wifi + ESP-MQTT (api nativa esp-idf)
+ *  tcp seguro + qos- 1
+ ****************************************************************************/
+
+#ifndef LITEWIFI_H
+#define LITEWIFI_H
+
+#include <Arduino.h>
+
+#if !defined(ESP32)
+  #error "LiteWIFI requer ESP32"
+#endif
+
+// inclusao de bibliotecas e apis do esp-idf
+#include <WiFi.h>
+#include <esp_idf_version.h>            // obter versao (anti bugs por causa de cores distintos)
+#include <mqtt_client.h>                // uso da api direta (pubsubclient nao suporte qos1 )
+#include <freertos/FreeRTOS.h>          // manipulacao direta no rtos
+#include <freertos/event_groups.h>      // man
+
+// limite maximo por pacote na camada TCP bruta auditada
+// obs: valor consta na bibliografia (tannenbaum - redes de computadores)
+#define LITEWIFI_TCP_MTU 1500
+
+// estados da Maquina de Estados (FSM) gerenciada pelo update() no loop princiapl
+enum LiteWIFIState : uint8_t {
+  LW_UNINITIALIZED = 0, 
+  LW_SLEEPING,          // radio wifi desligado ou em preparo para modo deep-sleep
+  LW_NET_DISCONNECTED,  // sem associacao wifi ou sem endereco IP valido
+  LW_NET_READY,         // wifi + IP validos, aguardando sessao MQTT (  / socket tcp)
+  LW_MQTT_READY,        // sessao MQTT ativa - pronto para publicacoes
+  LW_RECOVERING         // em janela de backoff
+};
+
+// codigos de diagnostico operacional (camada anti falso-positivo)
+// obs: baseado no LiteGSM (padronizacao das bibliotecas de rede / stack )
+enum LiteWIFIStatus : uint8_t {
+  LW_OK = 0,
+  LW_ERR_SLEEPING,
+  LW_ERR_WIFI_NOT_CONNECTED,
+  LW_ERR_WEAK_SIGNAL,
+  LW_ERR_INVALID_IP,
+  LW_ERR_MQTT_NOT_STARTED,
+  LW_ERR_MQTT_NOT_CONNECTED,
+  LW_ERR_MQTT_OUTBOX_CONGESTED,
+  LW_ERR_MQTT_PUB_FAILED,
+  LW_ERR_MQTT_PUBACK_TIMEOUT,
+  LW_ERR_PAYLOAD_TOO_LARGE,
+  LW_ERR_TCP_NOT_CONNECTED,
+  LW_ERR_TCP_CONNECT_FAILED,
+  LW_ERR_TCP_SEND_FAILED,
+  LW_ERR_TCP_SOCKET_BROKEN,
+  LW_ERR_MEMORY_LOW
+};
+
+// estrutura unica de configuracao
+// configuracao sera feita pelo user
+struct LiteWIFIConfig {
+  // Credenciais Wi-Fi
+  const char* ssid                 = "";
+  const char* password             = "";
+  const char* hostname             = "";       // vazio = usa ClientID gerado
+  int8_t      minRssi              = -88;      // limite minimo de sinal aceitavel (dBm)
+  uint32_t    wifiConnectTimeoutMs = 20000UL;
+  bool        disablePowerSave     = true;     // WIFI_PS_NONE evita jitter/latencia em TCP e MQTT
+
+  // Broker MQTT (ESP-MQTT nativo)
+  const char* mqttHost             = "broker.hivemq.com";       // broker publico para teste rapido
+  uint16_t    mqttPort             = 1883;                      // obs: porta padrao mqtt sem SSL/TLS
+  const char* mqttUser             = "";
+  const char* mqttPass             = "";
+  const char* clientId             = "";       // vazio: "LiteWIFI_<MAC>" deterministico (pode passar MAC)
+  uint16_t    keepAliveS           = 60;        // keep alive do socket
+  uint8_t     pubTimeoutS          = 30;       // timeout maximo aguardando PUBACK (QoS 1)
+  uint32_t    networkTimeoutMs     = 10000UL;  // timeout de operacoes de socket do ESP-MQTT
+  bool        cleanSession         = false;    // mantem sessao persistente (checar LiteGSM, é equivalente)
+
+  uint16_t    mqttBufferSize       = 4096;     // Buffer RX/TX comportando chunks escapados
+  uint16_t    mqttTaskStack        = 6144;      // 
+  uint8_t     mqttTaskPrio         = 5;         // 
+  size_t      maxOutboxBytes       = 8192;     // Protecao contra congestionamento da outbox
+
+  // Suporte SSL/TLS (DESATIVADO POR PADRAO)
+  bool        useTls                  = false;      // por padrao nao vamos utilizar TLS (usar ESPEncrypttt)
+  const char* caCertPem               = nullptr; // Certificado raiz PEM (null-terminated)
+  const char* clientCertPem           = nullptr; // Opcional: mTLS certificado do cliente
+  const char* clientKeyPem            = nullptr; // Opcional: mTLS chave privada do cliente
+  bool        skipCertCommonNameCheck = false;
+
+  // Estabilidade e monitoramento no update()
+  uint32_t    healthCheckIntervalMs = 30000UL;
+  bool        autoRecoverInUpdate   = true;
+
+  // fragmentacao de aplicacao
+  // correspondente ao publishSmart()
+  size_t      maxChunkSize          = 1200;
+};
+
+// estrutura de telemetria e auditoria interna
+struct LiteWIFIDiag {
+  LiteWIFIState  state                 = LiteWIFIState::LW_UNINITIALIZED;
+  bool           wifiConnected         = false;
+  int            rssi                  = -127;
+  String         localIP               = "0.0.0.0";
+  bool           mqttStarted           = false;
+  bool           mqttConnected         = false;
+  bool           sessionPresent        = false;
+  uint16_t       unexpectedDisconnects = 0;
+
+  // Auditoria MQTT QoS 1
+  int            lastPubMsgId          = -1;
+  int            lastPubAckMsgId       = -1;
+  int            outboxSize            = 0;
+  int            lastMqttErrType       = 0;
+  int            lastConnectReturnCode = 0;
+  int            lastTlsErr            = 0;
+  int            lastSockErrno         = 0;
+
+  // Auditoria TCP bruto seguro
+  bool           tcpOpen               = false;
+  uint32_t       tcpSentBytes          = 0;
+  uint32_t       tcpAckBytes           = 0;
+  uint32_t       tcpUnackedBytes       = 0;
+
+  // Memoria ESP32
+  uint32_t       freeHeap              = 0;
+  uint32_t       minFreeHeap           = 0;
+
+  LiteWIFIStatus lastStatus            = LiteWIFIStatus::LW_OK;
+};
+
+using WdtFeedCallback = void (*)();
+
+
+// Classe principal
+class LiteWIFI
+{
+public:
+  LiteWIFI();       // construtor da classe
+  ~LiteWIFI();      // destrutor caso necessario (talvez gateway lora)
+
+  // Configuracao, debug e watchdog (OBS: IMPORTANTE WATCHDOG PRINCIPALMENTE NO GATEWAY LORA)
+  void setConfig(const LiteWIFIConfig& cfg);
+  void setDebug(bool enabled, Stream* debugStream = &Serial);
+  void setWdtCallback(WdtFeedCallback cb);
+
+  // Monitoramento nao bloqueante (chamar no loop())
+  void update();
+
+  // ciclo do wifi e modo de energia (des. radio)
+  bool begin();
+  bool begin(const LiteWIFIConfig& cfg);
+  bool beginOrResume();
+  bool connectNetwork(uint32_t netTimeoutMs = 0, bool forceReconnect = false);
+  bool disconnectNetwork();
+  bool sleep(bool disableRadio = true);
+  bool wake();
+
+  // sessao MQTT (ESP-MQTT)
+  bool mqttConnect(const char* willTopic = nullptr,const char* willMsg= nullptr, uint8_t willQos = 1,bool willRetain = false);
+  bool mqttDisconnect(bool destroyClient = false);
+  bool isMqttReallyConnected();
+
+  // Publicacao QoS 1 com confirmacao de PUBACK e fragmentacao inteligente
+  bool publishQoS1(const char* topic, const char* payload, size_t len,bool retain = false, bool skipPreFlight = false);
+  bool publishQoS1(const char* topic, const String& payload, bool retain = false, bool skipPreFlight = false);
+  bool publishSmart(const char* topic, const String& payload, size_t maxChunkOverride = 0);
+
+  // camada TCP segura
+  bool tcpConnect(const char* host, uint16_t port, uint32_t timeoutMs = 10000UL);
+  bool tcpDisconnect();
+  bool checkTcpSocketOpen();
+  bool checkTcpAckBuffer(uint32_t maxUnackedBytes = 1024);
+  bool sendRawTcpChecked(const uint8_t* data, size_t len, uint32_t ackTimeoutMs = 15000UL);
+
+  // verificacoes de estado e anti falso-positivo
+  bool isNetReady()  const { return _state == LW_NET_READY || _state == LW_MQTT_READY; }
+  bool isMqttReady() const { return _state == LW_MQTT_READY; }
+  bool checkWiFi();
+  bool checkSignal(int* outRssi = nullptr);
+  bool checkIP(String* outIp = nullptr);
+  LiteWIFIStatus preFlightCheck(bool checkMqtt = true, bool checkRawTcp = false);
+
+  // Recuperacao de conexao
+  bool recoverConnection();
+
+  // deep sleep seguro no ESP32
+  // obs: importante para preservar seg de fragmentos RTC no heap/RAM
+  bool prepareForEspDeepSleep();
+  static bool isWakingFromDeepSleep();
+  uint32_t getRtcBootCount() const;
+
+  // Diagnostico (desenvolverdor )
+  int    getSignalQuality();
+  String getLocalIP();
+  const LiteWIFIDiag& getDiagnostics() const { return _diag; }
+  void   printDiagnostics();
+
+  // 
+  static const char* decodeMqttConnectCode(int rc);
+  static const char* decodeMqttErrorType(int errType);
+  static const char* statusToString(LiteWIFIStatus st);
+  static const char* stateToString(LiteWIFIState st);
+
+private:
+
+  // EventGroup do FreeRTOS para sinc segura com a task ESP-MQTT
+  static constexpr EventBits_t EVT_MQTT_CONNECTED    = (1 << 0);
+  static constexpr EventBits_t EVT_MQTT_DISCONNECTED = (1 << 1);
+  static constexpr EventBits_t EVT_MQTT_PUBACK       = (1 << 2);
+  static constexpr EventBits_t EVT_MQTT_ERROR        = (1 << 3);
+
+  LiteWIFIConfig           _cfg;
+  LiteWIFIDiag             _diag;
+  Stream*                  _dbg        = &Serial;
+  bool                     _debugMode  = false;
+  WdtFeedCallback          _wdtCb      = nullptr;
+
+  LiteWIFIState            _state          = LiteWIFIState::LW_UNINITIALIZED;
+  bool                     _isSleeping     = false;
+  bool                     _wifiEvtBound   = false;
+  wifi_event_id_t          _wifiEventId    = 0;
+
+  esp_mqtt_client_handle_t _mqttClient     = nullptr;
+  EventGroupHandle_t       _mqttEvents     = nullptr;
+  portMUX_TYPE             _spinlock       = portMUX_INITIALIZER_UNLOCKED;
+
+  // Variaveis compartilhadas entre a task do ESP-MQTT e a task do usuario
+  volatile bool            _mqttConnFlag   = false;
+  volatile int             _lastPubAckId   = -1;
+
+  // Socket TCP
+  int                      _tcpSock        = -1;
+
+  // Contadores de recuperacao e seq dos fragmentos
+  uint16_t                 _failCount      = 0;
+  uint16_t                 _msgSeq         = 0;
+
+  // temporizacao do update()
+  uint32_t                 _lastHealthCheckMs = 0;
+  uint32_t                 _lastRecoveryTryMs = 0;
+  uint32_t                 _recoveryBackoffMs = 5000UL;
+
+  // Strings da inst
+  String                   _resolvedClientId;
+  String                   _resolvedUri;
+  String                   _lwtTopic;
+  String                   _lwtMsg;
+
+  // Callbacks
+  void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info);
+  static void mqttEventBridge(void* handlerArgs, esp_event_base_t base, int32_t eventId, void* eventData);
+  void handleMqttEvent(esp_mqtt_event_handle_t event);
+
+  // Metodos auxiliares
+  void   setState(LiteWIFIState st);
+  void   safeDelay(uint32_t ms);
+  void   logf(const char* fmt, ...);
+  String buildDefaultClientId();
+  String buildBrokerUri();
+  bool   initMqttClient(const char* willTopic, const char* willMsg, uint8_t willQos, bool willRetain);
+  void   destroyMqttClient();
+  bool   configureSafeTcpSocket(int sock, uint32_t timeoutMs);
+};
+
+#endif // LITEWIFI_H
