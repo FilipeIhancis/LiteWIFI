@@ -1337,3 +1337,29 @@ const char* LiteWIFI::stateToString(LiteWIFIState st) {
     default:                  return "UNKNOWN";
   }
 }
+
+void LiteWIFI::printLastError(Stream* out) const
+{
+  Stream* s = out ? out : (_dbg ? _dbg : &Serial);
+  if (!s) return;
+
+  s->printf("[LiteWIFI] Status: %s | FSM: %s",
+            statusToString(_diag.lastStatus),
+            stateToString(_state));
+
+  // Exibe detalhes de transporte apenas quando o ultimo status for erro de MQTT ou TCP
+  if (_diag.lastStatus != LW_OK) {
+    if (_diag.lastMqttErrType != 0 || _diag.lastConnectReturnCode != 0) {
+      s->printf(" | MQTT: %s (RC: %s)",
+                decodeMqttErrorType(_diag.lastMqttErrType),
+                decodeMqttConnectCode(_diag.lastConnectReturnCode));
+    }
+    if (_diag.lastTlsErr != 0) {
+      s->printf(" | TLS: 0x%X", _diag.lastTlsErr);
+    }
+    if (_diag.lastSockErrno != 0) {
+      s->printf(" | errno: %d", _diag.lastSockErrno);
+    }
+  }
+  s->println();
+}

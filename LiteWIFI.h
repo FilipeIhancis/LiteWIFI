@@ -204,6 +204,13 @@ public:
   static const char* statusToString(LiteWIFIStatus st);
   static const char* stateToString(LiteWIFIState st);
 
+  // VERIFICACAO DE STATUS ETC pelo usaurio
+  LiteWIFIStatus lastStatus() const { return _diag.lastStatus; }
+  const char*    lastError()  const { return statusToString(_diag.lastStatus); }
+  LiteWIFIState  state()      const { return _state; }
+  const char*    stateStr()   const { return stateToString(_state); }
+  void           printLastError(Stream* out = nullptr) const;
+
 private:
 
   // EventGroup do FreeRTOS para sinc segura com a task ESP-MQTT
