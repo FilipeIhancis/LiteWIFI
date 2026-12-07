@@ -28,6 +28,7 @@ RTC_DATA_ATTR static struct {
 
 LiteWIFI::LiteWIFI() {
   _mqttEvents = xEventGroupCreate();
+  _logMutex   = xSemaphoreCreateMutex();
 }
 
 LiteWIFI::~LiteWIFI()
@@ -42,6 +43,10 @@ LiteWIFI::~LiteWIFI()
     if (_mqttEvents) {
         vEventGroupDelete(_mqttEvents);
         _mqttEvents = nullptr;
+    }
+    if (_logMutex) {
+        vSemaphoreDelete(_logMutex);
+        _logMutex = nullptr;
     }
 }
 
@@ -69,15 +74,61 @@ void LiteWIFI::setWdtCallback(WdtFeedCallback cb) {
 }
 
 
-void LiteWIFI::setState(LiteWIFIState st) {
+void LiteWIFI::setState(LiteWIFIState st)
+{
+  LiteWIFIState prev;
+  bool changed = false;
+
+  // log ocorre fora do spinlock para nao bloquear interrupcoes
+  portENTER_CRITICAL(&_spinlock);
+  prev = _state;
+
   if (_state != st) {
-    logf("[LiteWIFI] [FSM] %s -> %s\n", stateToString(_state), stateToString(st));
     _state = st;
     _diag.state = st;
+    changed = true;
   }
+  portEXIT_CRITICAL(&_spinlock);
+
+  if (changed)  logf("[LiteWIFI] [FSM] %s -> %s\n", stateToString(prev), stateToString(st));
+}
+
+void LiteWIFI::setDiagIp(const char* ipStr)
+{
+  const char* src = (ipStr && ipStr[0] != '\0') ? ipStr : "0.0.0.0";
+  portENTER_CRITICAL(&_spinlock);
+  strncpy(_diag.localIP, src, sizeof(_diag.localIP) - 1);
+  _diag.localIP[sizeof(_diag.localIP) - 1] = '\0';
+  portEXIT_CRITICAL(&_spinlock);
+}
+
+void LiteWIFI::clearPubAckRing()
+{
+  portENTER_CRITICAL(&_spinlock);
+  for (uint8_t i = 0; i < PUBACK_RING_SIZE; i++) {
+    _pubAckRing[i] = -1;
+  }
+  _pubAckRingIdx = 0;
+  portEXIT_CRITICAL(&_spinlock);
+}
+
+bool LiteWIFI::consumePubAck(int msgId)
+{
+  bool found = false;
+  portENTER_CRITICAL(&_spinlock);
+  for (uint8_t i = 0; i < PUBACK_RING_SIZE; i++) {
+    if (_pubAckRing[i] == msgId) {
+      _pubAckRing[i] = -1;
+      found = true;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&_spinlock);
+  return found;
 }
 
 void LiteWIFI::safeDelay(uint32_t ms) {
+    // delay nao bloqueante
   uint32_t start = millis();
   while ((uint32_t)(millis() - start) < ms) {
     if (_wdtCb) _wdtCb();
@@ -85,14 +136,24 @@ void LiteWIFI::safeDelay(uint32_t ms) {
   }
 }
 
-void LiteWIFI::logf(const char* fmt, ...) {
+void LiteWIFI::logf(const char* fmt, ...)
+{
   if (!_debugMode || !_dbg) return;
+
   char buf[256];
   va_list args;
   va_start(args, fmt);
   vsnprintf(buf, sizeof(buf), fmt, args);
   va_end(args);
-  _dbg->print(buf);
+
+  // Mutex com timeout curto
+  // lida com core0/1
+  if (_logMutex && xSemaphoreTake(_logMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    _dbg->print(buf);
+    xSemaphoreGive(_logMutex);
+  } else {
+    _dbg->print(buf);
+  }
 }
 
 String LiteWIFI::buildDefaultClientId() {
@@ -109,46 +170,101 @@ String LiteWIFI::buildBrokerUri() {
   return String(uri);
 }
 
+bool LiteWIFI::isTransientWifiReason(uint8_t reason) {
+  switch (reason) {
+    case 2:             // AUTH_EXPIRE (sessao antiga no AP / roteador)
+    case 4:             // ASSOC_EXPIRE
+    case 8:             // ASSOC_LEAVE
+    case 15:            // 4WAY_HANDSHAKE_TIMEOUT
+    case 200:           // BEACON_TIMEOUT
+    case 201:           // NO_AP_FOUND
+    case 202:           // AUTH_FAIL (pode ocorrer em handshake inicial ruidoso)
+    case 203:           // ASSOC_FAIL
+    case 204:           // HANDSHAKE_TIMEOUT
+    case 205:           // CONNECTION_FAIL
+      return true;
+    default:
+      return false;
+  }
+}
+
 void LiteWIFI::onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
 {
   switch (event)
   {
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      _diag.wifiConnected = true;
-      _diag.localIP = WiFi.localIP().toString();
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+      IPAddress ip(info.got_ip.ip_info.ip.addr);
+      char ipBuf[16];
+      snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+      setDiagIp(ipBuf);
+
+      _diag.wifiConnected    = true;
+      _diag.hasConnectedOnce = true;
+      _diag.lastWifiReason   = 0;
+      _wasWifiConnected      = true;
+      _wifiDropDuringConnect = false;
+
       logf("[LiteWIFI] [EVT WIFI] IP obtido: %s (RSSI=%d dBm)\n",
-           _diag.localIP.c_str(), WiFi.RSSI());
+           ipBuf, WiFi.RSSI());
+
       if (_state != LW_MQTT_READY && !_isSleeping) {
         setState(LW_NET_READY);
       }
       break;
+    }
 
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      _diag.wifiConnected = false;
-      _diag.localIP = "0.0.0.0";
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      uint8_t reason = info.wifi_sta_disconnected.reason;
+      _diag.wifiConnected  = false;
+      _diag.lastWifiReason = reason;
+      setDiagIp("0.0.0.0");
+
       portENTER_CRITICAL(&_spinlock);
       _mqttConnFlag = false;
       portEXIT_CRITICAL(&_spinlock);
       _diag.mqttConnected = false;
-      if (!_isSleeping) {
-        _diag.unexpectedDisconnects++;
-        logf("[LiteWIFI] [EVT WIFI] Desconectado (reason=%u).\n",
-             info.wifi_sta_disconnected.reason);
-        setState(LW_NET_DISCONNECTED);
-      }
+
       if (_mqttEvents) {
+        xEventGroupClearBits(_mqttEvents, EVT_MQTT_CONNECTED);
         xEventGroupSetBits(_mqttEvents, EVT_MQTT_DISCONNECTED);
       }
-      break;
 
+      // Desconexao intencional (sleep, disconnectNetwork ou limpeza de boot)
+      if (_isSleeping || _expectingWifiDrop) {
+        _wasWifiConnected = false;
+        break;
+      }
+
+      // Falha durante handshake de connectNetwork(): nao e queda inesperada
+      if (_wifiConnecting) {
+        _connectDropReason     = reason;
+        _wifiDropDuringConnect = true;
+        logf("[LiteWIFI] [EVT WIFI] Associacao interrompida (reason=%u: %s).\n",
+             reason, decodeWifiReason(reason));
+        break;
+      }
+
+      // Queda real de uma conexao que estava ativa
+      if (_wasWifiConnected) {
+        _wasWifiConnected = false;
+        _diag.unexpectedDisconnects++;
+        logf("[LiteWIFI] [EVT WIFI] Queda inesperada (reason=%u: %s).\n",
+             reason, decodeWifiReason(reason));
+        setState(LW_NET_DISCONNECTED);
+      } else {
+        // Evento residual do driver antes da primeira associacao valida
+        logf("[LiteWIFI] [EVT WIFI] Aviso de boot/driver (reason=%u: %s) ignorado como queda.\n",
+             reason, decodeWifiReason(reason));
+      }
+      break;
+    }
     case ARDUINO_EVENT_WIFI_STA_LOST_IP:
-      _diag.localIP = "0.0.0.0";
-      if (!_isSleeping) {
+      setDiagIp("0.0.0.0");
+      if (!_isSleeping && !_expectingWifiDrop && _wasWifiConnected) {
         logf("[LiteWIFI] [EVT WIFI] IP perdido.\n");
         setState(LW_NET_DISCONNECTED);
       }
       break;
-
     default:
       break;
   }
@@ -159,7 +275,7 @@ void LiteWIFI::mqttEventBridge(void* handlerArgs, esp_event_base_t base, int32_t
   (void)eventId;
   LiteWIFI* self = static_cast<LiteWIFI*>(handlerArgs);
 
-  if (self && eventData)    self->handleMqttEvent(static_cast<esp_mqtt_event_handle_t>(eventData));
+  if (self && eventData) self->handleMqttEvent(static_cast<esp_mqtt_event_handle_t>(eventData));
 }
 
 void LiteWIFI::handleMqttEvent(esp_mqtt_event_handle_t event)
@@ -173,40 +289,52 @@ void LiteWIFI::handleMqttEvent(esp_mqtt_event_handle_t event)
     case MQTT_EVENT_CONNECTED:
       portENTER_CRITICAL(&_spinlock);
       _mqttConnFlag = true;
+      strncpy(_lastMqttIp, _diag.localIP, sizeof(_lastMqttIp) - 1);
+      _lastMqttIp[sizeof(_lastMqttIp) - 1] = '\0';
       portEXIT_CRITICAL(&_spinlock);
-      _diag.mqttConnected  = true;
-      _diag.sessionPresent = (event->session_present != 0);
+
+      _diag.mqttConnected         = true;
+      _diag.sessionPresent        = (event->session_present != 0);
       _diag.lastConnectReturnCode = 0;
+      _diag.lastMqttErrType       = 0;
       _failCount = 0;
+
       logf("[LiteWIFI] [EVT MQTT] Conectado (session_present=%d).\n", event->session_present);
       setState(LW_MQTT_READY);
+
       if (_mqttEvents) {
         xEventGroupClearBits(_mqttEvents, EVT_MQTT_DISCONNECTED | EVT_MQTT_ERROR);
         xEventGroupSetBits(_mqttEvents, EVT_MQTT_CONNECTED);
       }
       break;
 
-    case MQTT_EVENT_DISCONNECTED:
+    case MQTT_EVENT_DISCONNECTED: {
+      bool wasMqttConn = false;
       portENTER_CRITICAL(&_spinlock);
+      wasMqttConn   = _mqttConnFlag;
       _mqttConnFlag = false;
       portEXIT_CRITICAL(&_spinlock);
       _diag.mqttConnected = false;
+
       logf("[LiteWIFI] [EVT MQTT] Desconectado do broker.\n");
-      if (!_isSleeping && _state == LW_MQTT_READY) {
+      if (!_isSleeping && wasMqttConn && _state == LW_MQTT_READY) {
         _diag.unexpectedDisconnects++;
         setState(checkWiFi() ? LW_NET_READY : LW_NET_DISCONNECTED);
       }
+
       if (_mqttEvents) {
         xEventGroupClearBits(_mqttEvents, EVT_MQTT_CONNECTED);
         xEventGroupSetBits(_mqttEvents, EVT_MQTT_DISCONNECTED);
       }
       break;
-
+    }
     case MQTT_EVENT_PUBLISHED:
       // Disparado exclusivamente quando o broker devolve o PUBACK em QoS 1
       portENTER_CRITICAL(&_spinlock);
-      _lastPubAckId = event->msg_id;
+      _pubAckRing[_pubAckRingIdx] = event->msg_id;
+      _pubAckRingIdx = (_pubAckRingIdx + 1) % PUBACK_RING_SIZE;
       portEXIT_CRITICAL(&_spinlock);
+
       _diag.lastPubAckMsgId = event->msg_id;
       logf("[LiteWIFI] [EVT MQTT] PUBACK confirmado (msg_id=%d).\n", event->msg_id);
       if (_mqttEvents) {
@@ -221,7 +349,6 @@ void LiteWIFI::handleMqttEvent(esp_mqtt_event_handle_t event)
         _diag.lastTlsErr            = (int)event->error_handle->esp_tls_last_esp_err;
         _diag.lastSockErrno         = (int)event->error_handle->esp_transport_sock_errno;
 
-        // informa erro
         logf("[LiteWIFI] [EVT MQTT] ERRO: tipo=%d (%s) | rc=%d (%s) | tls=0x%X | errno=%d\n",
              _diag.lastMqttErrType,
              decodeMqttErrorType(_diag.lastMqttErrType),
@@ -258,8 +385,8 @@ bool LiteWIFI::begin()
   if (_resolvedClientId.isEmpty()) {
     _resolvedClientId = (_cfg.clientId && strlen(_cfg.clientId) > 0) ? String(_cfg.clientId) : buildDefaultClientId();
   }
-  _resolvedUri = buildBrokerUri();
 
+  _resolvedUri = buildBrokerUri();
   _isSleeping = false;
 
   // Registra listener passivo de eventos Wi-Fi apenas uma vez
@@ -277,15 +404,28 @@ bool LiteWIFI::begin()
   WiFi.setAutoReconnect(false); // Controle pela FSM da bib
   WiFi.mode(WIFI_STA);
 
+  // configura hostwifi
   const char* host = (_cfg.hostname && strlen(_cfg.hostname) > 0) ? _cfg.hostname : _resolvedClientId.c_str();
-
   WiFi.setHostname(host);
 
-  if (_cfg.disablePowerSave) {
-    esp_wifi_set_ps(WIFI_PS_NONE);
+  // estabilização do driver sta
+  safeDelay(100);
+  if (_cfg.disablePowerSave)    esp_wifi_set_ps(WIFI_PS_NONE);
+
+  // Se e o primeiro boot e o radio nao esta associado, garante estado STA limpo
+  // elimina falso positivo no primeiro boot por exemplo
+  if (!_diag.hasConnectedOnce && WiFi.status() != WL_CONNECTED) {
+    _expectingWifiDrop = true;
+    WiFi.disconnect(false, true);
+    safeDelay(100);
+    _expectingWifiDrop = false;
   }
 
-  logf("[LiteWIFI] Radio Wi-Fi pronto | ClientID: %s | URI: %s | TLS: %s\n", _resolvedClientId.c_str(), _resolvedUri.c_str(), _cfg.useTls ? "ON" : "OFF");
+  _lastHealthCheckMs = millis();
+  _lastRecoveryTryMs = millis();
+
+  logf("[LiteWIFI] Radio Wi-Fi pronto | ClientID: %s | URI: %s | TLS: %s\n",
+       _resolvedClientId.c_str(), _resolvedUri.c_str(), _cfg.useTls ? "ON" : "OFF");
 
   setState(checkWiFi() && checkIP() ? LW_NET_READY : LW_NET_DISCONNECTED);
   return true;
@@ -321,41 +461,84 @@ bool LiteWIFI::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   }
 
   if (forceReconnect) {
+    _expectingWifiDrop = true;
     WiFi.disconnect(false, false);
     safeDelay(200);
+    _expectingWifiDrop = false;
   }
 
   uint32_t timeout = (netTimeoutMs > 0) ? netTimeoutMs : _cfg.wifiConnectTimeoutMs;
-  logf("[LiteWIFI] Conectando ao Wi-Fi '%s' (timeout=%lus)...\n", _cfg.ssid, timeout / 1000UL);
+  uint8_t  maxRetries = max((uint8_t)1, _cfg.wifiHandshakeRetries);
+  uint8_t  retryCount = 0;
 
-  // inicializacao wifi
+  logf("[LiteWIFI] Conectando ao Wi-Fi '%s' (timeout=%lus)...\n",
+       _cfg.ssid, timeout / 1000UL);
+
+  _wifiConnecting        = true;
+  _wifiDropDuringConnect = false;
+  _connectDropReason     = 0;
+
   WiFi.begin(_cfg.ssid, _cfg.password);
 
   uint32_t start = millis();
   while ((uint32_t)(millis() - start) < timeout) {
     if (checkWiFi() && checkIP()) {
+      _wifiConnecting = false;
       int rssi = getSignalQuality();
+      _diag.rssi = rssi;
       logf("[LiteWIFI] Wi-Fi conectado | IP=%s | RSSI=%d dBm\n",
-           _diag.localIP.c_str(), rssi);
+           _diag.localIP, rssi);
       setState(LW_NET_READY);
       return true;
     }
+    // Se o AP derrubou o handshake:
+    if (_wifiDropDuringConnect)
+    {
+      uint8_t reason = _connectDropReason;
+      _wifiDropDuringConnect = false;
+
+      if (retryCount < maxRetries && isTransientWifiReason(reason)) {
+        retryCount++;
+        uint32_t elapsed = (uint32_t)(millis() - start);
+        if (elapsed + 1200UL < timeout) {
+          logf("[LiteWIFI] Retentando associacao Wi-Fi (%u/%u) apos reason=%u (%s)...\n",
+               retryCount, maxRetries, reason, decodeWifiReason(reason));
+
+          // Pausa para o AP descartar a sessao anterior antes da nova tentativa
+          safeDelay(600);
+          _expectingWifiDrop = true;
+          WiFi.disconnect(false, false);
+          safeDelay(150);
+          _expectingWifiDrop = false;
+
+          WiFi.begin(_cfg.ssid, _cfg.password);
+          continue;
+        }
+      }
+    }
     safeDelay(100);
   }
-
-  logf("[LiteWIFI] ERRO: Timeout na conexao Wi-Fi.\n");
+  _wifiConnecting    = false;
+  _lastRecoveryTryMs = millis(); // Garante respeito ao backoff inicial no update()
+  logf("[LiteWIFI] ERRO: Timeout na conexao Wi-Fi (ultimo reason=%u: %s).\n", _diag.lastWifiReason, decodeWifiReason(_diag.lastWifiReason));
   _diag.lastStatus = LW_ERR_WIFI_NOT_CONNECTED;
   setState(LW_NET_DISCONNECTED);
   return false;
 }
 
-bool LiteWIFI::disconnectNetwork() {
-  mqttDisconnect(false);                // 
-  tcpDisconnect();                      // fin socket tcp
-  WiFi.disconnect(false, false);        // desconecta wifi
+bool LiteWIFI::disconnectNetwork()
+{
+  mqttDisconnect(false);
+  tcpDisconnect();
+
+  _expectingWifiDrop = true;
+  WiFi.disconnect(false, false);
   safeDelay(150);
+  _expectingWifiDrop = false;
+  _wasWifiConnected  = false;
+
   _diag.wifiConnected = false;
-  _diag.localIP = "0.0.0.0";
+  setDiagIp("0.0.0.0");
   setState(LW_NET_DISCONNECTED);
   return true;
 }
@@ -363,8 +546,10 @@ bool LiteWIFI::disconnectNetwork() {
 bool LiteWIFI::sleep(bool disableRadio)
 {
   if (_isSleeping) return true;
+
   logf("[LiteWIFI] Entrando em modo Sleep (disableRadio=%d)...\n", disableRadio);
   _isSleeping = true;
+  _expectingWifiDrop = true;
 
   // desconexoes seguras antes do deep sleep
   mqttDisconnect(true);
@@ -375,19 +560,25 @@ bool LiteWIFI::sleep(bool disableRadio)
     WiFi.mode(WIFI_OFF);
     esp_wifi_stop();        // stop nativo
   }
-
+  _wasWifiConnected  = false;
+  _expectingWifiDrop = false;
+  setDiagIp("0.0.0.0");
   setState(LW_SLEEPING);
   return true;
 }
 
-bool LiteWIFI::wake() {
+bool LiteWIFI::wake()
+{
   if (!_isSleeping) return true;
+
   logf("[LiteWIFI] Acordando radio Wi-Fi...\n");
   _isSleeping = false;
+
   return begin();
 }
 
-bool LiteWIFI::prepareForEspDeepSleep() {
+bool LiteWIFI::prepareForEspDeepSleep()
+{
   logf("[LiteWIFI] Preparando ESP32 para Deep Sleep (salvando msgSeq=%u em RTC)...\n", _msgSeq);
   g_wifiRtcState.magic     = LITEWIFI_RTC_MAGIC;
   g_wifiRtcState.msgSeq    = _msgSeq;
@@ -420,8 +611,7 @@ void LiteWIFI::update()
     if ((uint32_t)(now - _lastRecoveryTryMs) >= _recoveryBackoffMs)
     {
       _lastRecoveryTryMs = now;
-      logf("[LiteWIFI] [UPDATE] Recuperacao controlada (estado=%s, espera=%lus)...\n",
-           stateToString(_state), _recoveryBackoffMs / 1000UL);
+      logf("[LiteWIFI] [UPDATE] Recuperacao controlada (estado=%s, espera=%lus)...\n", stateToString(_state), _recoveryBackoffMs / 1000UL);
 
       bool ok = false;
       if (_state == LW_UNINITIALIZED) {
@@ -436,28 +626,25 @@ void LiteWIFI::update()
         _recoveryBackoffMs = 5000UL;
       } else {
         _recoveryBackoffMs = min(_recoveryBackoffMs * 2UL, 60000UL);
-        if (_state != LW_UNINITIALIZED) {
-          setState(LW_RECOVERING);
-        }
+        _lastRecoveryTryMs = millis();
+        if (_state != LW_UNINITIALIZED)     setState(LW_RECOVERING);
       }
     }
     return;
   }
-
   // checa periodicamente o estado
   // OBS: aumentar o intervalo caso esteja atrapalhando nas outras tarefas sequenciais
-  if ((uint32_t)(now - _lastHealthCheckMs) >= _cfg.healthCheckIntervalMs) {
-    _lastHealthCheckMs = now;
-    _diag.freeHeap    = ESP.getFreeHeap();
-    _diag.minFreeHeap = ESP.getMinFreeHeap();
+  if ((uint32_t)(now - _lastHealthCheckMs) >= _cfg.healthCheckIntervalMs)
+  {
+    _lastHealthCheckMs  = now;
+    _diag.freeHeap      = ESP.getFreeHeap();
+    _diag.minFreeHeap   = ESP.getMinFreeHeap();
 
     if (!checkWiFi() || !checkIP()) {
       setState(LW_NET_DISCONNECTED);
       return;
     }
-
     checkSignal();
-
     if (_state == LW_MQTT_READY && !isMqttReallyConnected())    setState(LW_NET_READY);
   }
 }
@@ -474,6 +661,7 @@ bool LiteWIFI::initMqttClient(const char* willTopic, const char* willMsg, uint8_
   // Garante buffer suficiente para quadros fragmentados e escapados
   uint16_t minBuf = (uint16_t)min((size_t)16384, _cfg.maxChunkSize * 2 + 256);
   uint16_t bufSz  = max(_cfg.mqttBufferSize, minBuf);
+  _activeMqttBufSz = bufSz;
 
   esp_mqtt_client_config_t mqttCfg = {};
 
@@ -494,20 +682,16 @@ bool LiteWIFI::initMqttClient(const char* willTopic, const char* willMsg, uint8_
 
     if (_cfg.mqttUser && strlen(_cfg.mqttUser) > 0) {
         mqttCfg.credentials.username = _cfg.mqttUser;
-        if (_cfg.mqttPass && strlen(_cfg.mqttPass) > 0) {
-        mqttCfg.credentials.authentication.password = _cfg.mqttPass;
-        }
+        if (_cfg.mqttPass && strlen(_cfg.mqttPass) > 0)     mqttCfg.credentials.authentication.password = _cfg.mqttPass;
     }
-
     if (_cfg.useTls) {
         mqttCfg.broker.verification.certificate = _cfg.caCertPem;
         mqttCfg.broker.verification.skip_cert_common_name_check = _cfg.skipCertCommonNameCheck;
         if (_cfg.clientCertPem && _cfg.clientKeyPem) {
-        mqttCfg.credentials.authentication.certificate = _cfg.clientCertPem;
-        mqttCfg.credentials.authentication.key         = _cfg.clientKeyPem;
+            mqttCfg.credentials.authentication.certificate = _cfg.clientCertPem;
+            mqttCfg.credentials.authentication.key         = _cfg.clientKeyPem;
         }
     }
-
     if (!_lwtTopic.isEmpty()) {
         mqttCfg.session.last_will.topic   = _lwtTopic.c_str();
         mqttCfg.session.last_will.msg     = _lwtMsg.c_str();
@@ -573,23 +757,28 @@ bool LiteWIFI::initMqttClient(const char* willTopic, const char* willMsg, uint8_
 
 void LiteWIFI::destroyMqttClient()
 {
+    // obs: nao chamar dentro de callback mqtt
   if (_mqttClient) {
-    esp_mqtt_client_stop(_mqttClient);
+    if (_diag.mqttStarted) {
+      esp_mqtt_client_stop(_mqttClient);
+    }
     esp_mqtt_client_destroy(_mqttClient);
     _mqttClient = nullptr;
   }
   portENTER_CRITICAL(&_spinlock);
   _mqttConnFlag = false;
+  strncpy(_lastMqttIp, "0.0.0.0", sizeof(_lastMqttIp));
   portEXIT_CRITICAL(&_spinlock);
+
   _diag.mqttStarted   = false;
   _diag.mqttConnected = false;
 }
 
 bool LiteWIFI::mqttConnect(const char* willTopic, const char* willMsg, uint8_t willQos, bool willRetain)
 {
-   // antes de conectar realiza verificacoes de estado e conectividade atuais
-  if (_isSleeping) {
+   if (_isSleeping) {
     logf("[LiteWIFI] MQTT Connect bloqueado: em sleep.\n");
+    _diag.lastStatus = LW_ERR_SLEEPING;
     return false;
   }
   if (!checkWiFi() || !checkIP()) {
@@ -600,14 +789,26 @@ bool LiteWIFI::mqttConnect(const char* willTopic, const char* willMsg, uint8_t w
     setState(LW_MQTT_READY);
     return true;
   }
-  if (_mqttClient == nullptr || (willTopic && strlen(willTopic) > 0)) {
+  // Detecta mudanca de IP local desde a ultima sessao MQTT
+  bool ipChanged = false;
+  if (_diag.mqttStarted && strcmp(_lastMqttIp, "0.0.0.0") != 0) {
+    ipChanged = (strcmp(_lastMqttIp, _diag.localIP) != 0);
+  }
+
+  // Recria cliente se nao existir
+  if (_mqttClient == nullptr || ipChanged || (willTopic && strlen(willTopic) > 0)) {
+    if (ipChanged) {
+      logf("[LiteWIFI] IP alterado (%s -> %s). Recriando cliente ESP-MQTT.\n",
+           _lastMqttIp, _diag.localIP);
+    }
     destroyMqttClient();
     if (!initMqttClient(willTopic, willMsg, willQos, willRetain)) {
       _failCount++;
+      _lastRecoveryTryMs = millis();
       return false;
     }
   }
-  // clear para evitar bugs no group
+
   xEventGroupClearBits(_mqttEvents, EVT_MQTT_CONNECTED | EVT_MQTT_DISCONNECTED | EVT_MQTT_ERROR);
 
   esp_err_t err;
@@ -618,19 +819,31 @@ bool LiteWIFI::mqttConnect(const char* willTopic, const char* willMsg, uint8_t w
     }
   } else {
     err = esp_mqtt_client_reconnect(_mqttClient);
+    // Fallback: se reconnect falhar por estado interno inconsistente, recria limpo
+    if (err != ESP_OK) {
+      logf("[LiteWIFI] Reconnect retornou err=%d -> recriando cliente ESP-MQTT.\n", err);
+      destroyMqttClient();
+      if (initMqttClient(willTopic, willMsg, willQos, willRetain)) {
+        err = esp_mqtt_client_start(_mqttClient);
+        if (err == ESP_OK) {
+          _diag.mqttStarted = true;
+        }
+      }
+    }
   }
 
   if (err != ESP_OK) {
     logf("[LiteWIFI] ERRO ao iniciar/reconectar ESP-MQTT (err=%d).\n", err);
+    _diag.lastStatus   = LW_ERR_MQTT_NOT_STARTED;
     _failCount++;
+    _lastRecoveryTryMs = millis();
     return false;
   }
 
-  // aguarda MQTT_EVENT_CONNECTED sem timeout do WDT
-  uint32_t timeoutMs = _cfg.networkTimeoutMs + 5000UL;  // 50 ms
+  // Aguarda MQTT_EVENT_CONNECTED em fatias de 50ms alimentando WDT
+  uint32_t timeoutMs = _cfg.networkTimeoutMs + 5000UL;
   uint32_t start = millis();
-  while ((uint32_t)(millis() - start) < timeoutMs)
-  {
+  while ((uint32_t)(millis() - start) < timeoutMs) {
     if (_wdtCb) _wdtCb();
 
     EventBits_t bits = xEventGroupWaitBits(
@@ -640,16 +853,19 @@ bool LiteWIFI::mqttConnect(const char* willTopic, const char* willMsg, uint8_t w
     );
 
     if (bits & EVT_MQTT_CONNECTED) {
+      _diag.lastStatus = LW_OK;
       return true;
     }
     if (bits & (EVT_MQTT_ERROR | EVT_MQTT_DISCONNECTED)) {
       break;
     }
   }
-  // timeout alc
+
   logf("[LiteWIFI] ERRO: Falha ou timeout aguardando CONNACK do broker.\n");
-  _diag.lastStatus = LW_ERR_MQTT_NOT_CONNECTED;
+  _diag.lastStatus   = LW_ERR_MQTT_NOT_CONNECTED;
   _failCount++;
+  _lastRecoveryTryMs = millis();
+
   if (checkWiFi() && checkIP()) {
     setState(LW_NET_READY);
   } else {
@@ -716,14 +932,22 @@ bool LiteWIFI::publishQoS1(const char* topic, const char* payload, size_t len, b
     _diag.lastStatus = LW_ERR_SLEEPING;
     return false;
   }
+
   if (!topic || strlen(topic) == 0 || !payload) {
     _diag.lastStatus = LW_ERR_MQTT_PUB_FAILED;
     return false;
   }
+
+  // Valida se cabecalho MQTT + topico + payload
+  size_t estimatedFrameLen = strlen(topic) + len + 16;
+  if (_activeMqttBufSz > 0 && estimatedFrameLen > _activeMqttBufSz) {
+    logf("[LiteWIFI] [PUB] Payload (%u B) excede buffer MQTT (%u B).\n",(unsigned)estimatedFrameLen, (unsigned)_activeMqttBufSz);
+    _diag.lastStatus = LW_ERR_PAYLOAD_TOO_LARGE;
+    return false;
+  }
+
   if (!skipPreFlight) {
-    if (preFlightCheck(true, false) != LW_OK) {
-      return false;
-    }
+    if (preFlightCheck(true, false) != LW_OK)   return false;
   } else if (!isMqttReallyConnected()) {
     _diag.lastStatus = LW_ERR_MQTT_NOT_CONNECTED;
     return false;
@@ -741,24 +965,26 @@ bool LiteWIFI::publishQoS1(const char* topic, const char* payload, size_t len, b
     return false;
   }
 
-  // prepara sincronizacao antes da chamada de envio
-  // OBS: necessario caso esteja utilizando dual core
-  portENTER_CRITICAL(&_spinlock);
-  _lastPubAckId = -1;
-  portEXIT_CRITICAL(&_spinlock);
+  // Limpa ring buffer de PUBACK antes da chamada (evita race condition Core 0 / Core 1)
+  clearPubAckRing();
   xEventGroupClearBits(_mqttEvents, EVT_MQTT_PUBACK | EVT_MQTT_ERROR | EVT_MQTT_DISCONNECTED);
 
   uint8_t timeoutS = constrain(_cfg.pubTimeoutS, 1, 180);
-  logf("[LiteWIFI] [PUB] Enviando %u B em QoS 1 para '%s' (timeout=%us)...\n", (unsigned)len, topic, timeoutS);
+  logf("[LiteWIFI] [PUB] Enviando %u B em QoS 1 para '%s' (timeout=%us)...\n",
+       (unsigned)len, topic, timeoutS);
 
-  // QoS fixo em 1
-  // OBS: qos 2 adiciona latencia , verificar real necessidade 
+  // QoS fixo em 1 conforme requisito de projeto
   int msgId = esp_mqtt_client_publish(_mqttClient, topic, payload, (int)len, 1, retain ? 1 : 0);
   _diag.lastPubMsgId = msgId;
 
   if (msgId <= 0) {
-    logf("[LiteWIFI] [PUB] Falha ao enfileirar/enviar QoS 1 (ret=%d).\n", msgId);
-    _diag.lastStatus = LW_ERR_MQTT_PUB_FAILED;
+    if (msgId == -2) {
+      logf("[LiteWIFI] [PUB] Outbox cheia no ESP-MQTT (ret=-2).\n");
+      _diag.lastStatus = LW_ERR_MQTT_OUTBOX_CONGESTED;
+    } else {
+      logf("[LiteWIFI] [PUB] Falha ao enviar QoS 1 (ret=%d).\n", msgId);
+      _diag.lastStatus = LW_ERR_MQTT_PUB_FAILED;
+    }
     _failCount++;
     return false;
   }
@@ -767,16 +993,11 @@ bool LiteWIFI::publishQoS1(const char* topic, const char* payload, size_t len, b
   uint32_t timeoutMs = (uint32_t)timeoutS * 1000UL;
   uint32_t start = millis();
 
-  while ((uint32_t)(millis() - start) < timeoutMs)
-  {
+  while ((uint32_t)(millis() - start) < timeoutMs) {
     if (_wdtCb) _wdtCb();
 
-    int ackedId = -1;
-    portENTER_CRITICAL(&_spinlock);
-    ackedId = _lastPubAckId;
-    portEXIT_CRITICAL(&_spinlock);
-
-    if (ackedId == msgId) {
+    // Checa ring buffer antes do wait (caso PUBACK tenha chegado antes do retorno de publish)
+    if (consumePubAck(msgId)) {
       _diag.lastStatus = LW_OK;
       _failCount = 0;
       return true;
@@ -790,10 +1011,7 @@ bool LiteWIFI::publishQoS1(const char* topic, const char* payload, size_t len, b
 
     if (bits & EVT_MQTT_PUBACK) {
       xEventGroupClearBits(_mqttEvents, EVT_MQTT_PUBACK);
-      portENTER_CRITICAL(&_spinlock);
-      ackedId = _lastPubAckId;
-      portEXIT_CRITICAL(&_spinlock);
-      if (ackedId == msgId) {
+      if (consumePubAck(msgId)) {
         _diag.lastStatus = LW_OK;
         _failCount = 0;
         return true;
@@ -808,7 +1026,6 @@ bool LiteWIFI::publishQoS1(const char* topic, const char* payload, size_t len, b
     }
   }
 
-  // ERRO timeout do puback (falha qos1)
   logf("[LiteWIFI] [PUB] Timeout aguardando PUBACK (msg_id=%d).\n", msgId);
   _diag.lastStatus = LW_ERR_MQTT_PUBACK_TIMEOUT;
   _failCount++;
@@ -872,11 +1089,13 @@ bool LiteWIFI::publishSmart(const char* topic, const String& payload, size_t max
     frame += "\"}";
 
     if (!publishQoS1(topic, frame, false, (idx > 0))) {
-      logf("[LiteWIFI] [SMART] Falha na parte %u/%u. Abortando quadro %s.\n",
-           (unsigned)(idx + 1), (unsigned)totalParts, msgId);
+      logf("[LiteWIFI] [SMART] Falha na parte %u/%u. Abortando quadro %s.\n",(unsigned)(idx + 1), (unsigned)totalParts, msgId);
       return false;
     }
-    safeDelay(80);
+    // obs: roda o pre flight apenas para parte 1
+    if (idx + 1 < totalParts) {
+      safeDelay(80);
+    }
   }
 
   return true;
@@ -885,12 +1104,12 @@ bool LiteWIFI::publishSmart(const char* topic, const String& payload, size_t max
 
 bool LiteWIFI::configureSafeTcpSocket(int sock, uint32_t timeoutMs)
 {
-    // SOCKET TCP
+   int flag = 1;
 
-  int flag = 1;
-
-  // Keepalive para ver queda silenciosa
+  // Desativa para envio imediato sem retencao em buffer
   setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+
+  // keepalive tcp para deteccao de queda silenciosa do peer (sessao)
   setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
   int keepIdle  = 15;
   int keepIntvl = 5;
@@ -920,6 +1139,7 @@ bool LiteWIFI::tcpConnect(const char* host, uint16_t port, uint32_t timeoutMs)
 
   // evitar bugs caso o tcp ja esteja conectado
   tcpDisconnect();
+  if (_wdtCb) _wdtCb();
 
   struct addrinfo hints = {};
   hints.ai_family   = AF_INET;
@@ -930,6 +1150,8 @@ bool LiteWIFI::tcpConnect(const char* host, uint16_t port, uint32_t timeoutMs)
 
   struct addrinfo* res = nullptr;
   int dnsErr = getaddrinfo(host, portStr, &hints, &res);
+  if (_wdtCb) _wdtCb();
+
   if (dnsErr != 0 || !res) {
     logf("[LiteWIFI] [TCP] Erro DNS para %s (err=%d).\n", host, dnsErr);
     _diag.lastStatus = LW_ERR_TCP_CONNECT_FAILED;
@@ -991,11 +1213,14 @@ bool LiteWIFI::tcpConnect(const char* host, uint16_t port, uint32_t timeoutMs)
   // configuracao nao bloqueabte
   fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
   configureSafeTcpSocket(sock, timeoutMs);
+  
   _tcpSock              = sock;
   _diag.tcpOpen         = true;
   _diag.tcpSentBytes    = 0;
   _diag.tcpAckBytes     = 0;
   _diag.tcpUnackedBytes = 0;
+  _diag.lastStatus      = LW_OK;
+
   logf("[LiteWIFI] [TCP] Socket seguro conectado em %s:%u.\n", host, port);
   return true;
 }
@@ -1025,8 +1250,8 @@ bool LiteWIFI::checkTcpSocketOpen()
   socklen_t len = sizeof(soErr);
   if (getsockopt(_tcpSock, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0 || soErr != 0) {
     _diag.lastSockErrno = soErr;
-    _diag.tcpOpen       = false;
     _diag.lastStatus    = LW_ERR_TCP_SOCKET_BROKEN;
+    tcpDisconnect(); // Libera descritor lwIP imediatamente
     return false;
   }
 
@@ -1035,8 +1260,8 @@ bool LiteWIFI::checkTcpSocketOpen()
   int r = recv(_tcpSock, &dummy, 1, MSG_PEEK | MSG_DONTWAIT);
   if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
     _diag.lastSockErrno = (r == 0) ? 0 : errno;
-    _diag.tcpOpen       = false;
     _diag.lastStatus    = LW_ERR_TCP_SOCKET_BROKEN;
+    tcpDisconnect();
     return false;
   }
 
@@ -1049,17 +1274,14 @@ bool LiteWIFI::checkTcpAckBuffer(uint32_t maxUnackedBytes)
     if (!checkTcpSocketOpen()) return false;
 
     uint32_t unacked = 0;
+
     #ifdef TIOCOUTQ
-    int pending = 0;
-    if (ioctl(_tcpSock, TIOCOUTQ, &pending) == 0 && pending >= 0) {
-        unacked = (uint32_t)pending;
-    }
+        int pending = 0;
+        if (ioctl(_tcpSock, TIOCOUTQ, &pending) == 0 && pending >= 0)   unacked = (uint32_t)pending;
     #endif
 
   _diag.tcpUnackedBytes = unacked;
-  if (_diag.tcpSentBytes >= unacked) {
-    _diag.tcpAckBytes = _diag.tcpSentBytes - unacked;
-  }
+  if (_diag.tcpSentBytes >= unacked)    _diag.tcpAckBytes = _diag.tcpSentBytes - unacked;
 
   if (unacked > maxUnackedBytes) {
     _diag.lastStatus = LW_ERR_TCP_SEND_FAILED;
@@ -1074,15 +1296,13 @@ bool LiteWIFI::sendRawTcpChecked(const uint8_t* data, size_t len, uint32_t ackTi
     _diag.lastStatus = LW_ERR_PAYLOAD_TOO_LARGE;
     return false;
   }
-
-  if (preFlightCheck(false, true) != LW_OK) {
-    return false;
-  }
+  if (preFlightCheck(false, true) != LW_OK)     return false;
 
   size_t totalSent = 0;
   uint32_t start = millis();
 
-  while (totalSent < len && (uint32_t)(millis() - start) < ackTimeoutMs) {
+  while (totalSent < len && (uint32_t)(millis() - start) < ackTimeoutMs)
+  {
     if (_wdtCb) _wdtCb();
 
     fd_set wfds;
@@ -1094,6 +1314,7 @@ bool LiteWIFI::sendRawTcpChecked(const uint8_t* data, size_t len, uint32_t ackTi
     if (sel < 0) {
       _diag.lastSockErrno = errno;
       _diag.lastStatus    = LW_ERR_TCP_SEND_FAILED;
+      tcpDisconnect();
       return false;
     }
     if (sel == 0) continue;
@@ -1101,7 +1322,12 @@ bool LiteWIFI::sendRawTcpChecked(const uint8_t* data, size_t len, uint32_t ackTi
     int written = send(_tcpSock, data + totalSent, len - totalSent, 0);
     if (written <= 0) {
       _diag.lastSockErrno = errno;
-      _diag.lastStatus    = LW_ERR_TCP_SEND_FAILED;
+      if (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN) {
+        _diag.lastStatus = LW_ERR_TCP_SOCKET_BROKEN;
+        tcpDisconnect();
+      } else {
+        _diag.lastStatus = LW_ERR_TCP_SEND_FAILED;
+      }
       return false;
     }
 
@@ -1161,7 +1387,7 @@ bool LiteWIFI::checkIP(String* outIp)
 {
   // vefifica se foi atribuido um IP correto para tentar publicacao mqtt
   String ip = getLocalIP();
-  _diag.localIP = ip;
+  setDiagIp(ip.c_str());
   if (outIp) *outIp = ip;
 
   bool valid = (!ip.isEmpty() && ip != "0.0.0.0" && ip.indexOf('.') > 0);
@@ -1244,9 +1470,11 @@ bool LiteWIFI::recoverConnection()
     logf("[LiteWIFI] [RECOVERY] Ciclo completo de radio wifi.\n");
     mqttDisconnect(true);
     tcpDisconnect();
+    _expectingWifiDrop = true;
     WiFi.disconnect(true, false);
     WiFi.mode(WIFI_OFF);
     safeDelay(1500);
+    _expectingWifiDrop = false;
     return begin() && connectNetwork(0, true) && mqttConnect();
   }
 
@@ -1256,31 +1484,92 @@ bool LiteWIFI::recoverConnection()
   g_wifiRtcState.failCount = 0;
   mqttDisconnect(true);
   tcpDisconnect();
+  _expectingWifiDrop = true;
   esp_wifi_stop();
   safeDelay(1500);
   esp_wifi_start();
   safeDelay(500);
+  _expectingWifiDrop = false;
   return begin() && connectNetwork(0, true) && mqttConnect();
+}
+
+void LiteWIFI::printLastError(Stream* out) const
+{
+  Stream* s = out ? out : (_dbg ? _dbg : &Serial);
+
+  if (!s) return;
+
+  s->printf("[LiteWIFI] Status: %s | FSM: %s",statusToString(_diag.lastStatus), stateToString(_state));
+
+  if (_diag.lastStatus != LW_OK) {
+    if (_diag.lastWifiReason != 0 && (_diag.lastStatus == LW_ERR_WIFI_NOT_CONNECTED || _diag.lastStatus == LW_ERR_INVALID_IP)) {
+      s->printf(" | WiFi: %u (%s)",_diag.lastWifiReason, decodeWifiReason(_diag.lastWifiReason));
+    }
+    if (_diag.lastMqttErrType != 0 || _diag.lastConnectReturnCode != 0) {
+      s->printf(" | MQTT: %s (RC: %s)",decodeMqttErrorType(_diag.lastMqttErrType),decodeMqttConnectCode(_diag.lastConnectReturnCode));
+    }
+    if (_diag.lastTlsErr != 0) {
+      s->printf(" | TLS: 0x%X", _diag.lastTlsErr);
+    }
+    if (_diag.lastSockErrno != 0) {
+      s->printf(" | errno: %d", _diag.lastSockErrno);
+    }
+  }
+  s->println();
 }
 
 void LiteWIFI::printDiagnostics()
 {
   if (!_dbg) return;
 
+  // Preserva lastStatus
+  LiteWIFIStatus savedStatus = _diag.lastStatus;
+
   _diag.freeHeap    = ESP.getFreeHeap();
   _diag.minFreeHeap = ESP.getMinFreeHeap();
-  if (_mqttClient) {
-    _diag.outboxSize = esp_mqtt_client_get_outbox_size(_mqttClient);
-  }
+  if (_mqttClient)  _diag.outboxSize = esp_mqtt_client_get_outbox_size(_mqttClient);
 
+  bool wifiOk = checkWiFi();
+  bool mqttOk = isMqttReallyConnected();
+  String ip   = getLocalIP();
+
+  _diag.lastStatus = savedStatus;
   _dbg->println(F("\n[LiteWIFI DIAGNOSTICO]"));
-  _dbg->printf("FSM State   : %s | Sleeping: %d | Quedas: %u\n", stateToString(_state), _isSleeping, _diag.unexpectedDisconnects);
-  _dbg->printf("Wi-Fi STA   : %s | RSSI: %d dBm | IP: %s\n", checkWiFi() ? "CONECTADO" : "DESCONECTADO", getSignalQuality(), getLocalIP().c_str());
-  _dbg->printf("MQTT URI    : %s | TLS: %s | ClientID: %s\n", _resolvedUri.c_str(), _cfg.useTls ? "ON" : "OFF", _resolvedClientId.c_str());
-  _dbg->printf("MQTT Status : Started=%d | Connected=%d | SessionPresent=%d | Outbox=%d B\n", _diag.mqttStarted, isMqttReallyConnected(), _diag.sessionPresent, _diag.outboxSize);
-  _dbg->printf("MQTT QoS 1  : LastPubId=%d | LastPubAckId=%d | MsgSeq=0x%04X\n", _diag.lastPubMsgId, _diag.lastPubAckMsgId, _msgSeq);
-  _dbg->printf("TCP Seguro  : Open=%d | Sent=%lu | Ack=%lu | Unacked=%lu\n", _diag.tcpOpen, (unsigned long)_diag.tcpSentBytes, (unsigned long)_diag.tcpAckBytes,(unsigned long)_diag.tcpUnackedBytes);
-  _dbg->println(F("----\n"));
+  _dbg->printf("FSM State   : %s | Sleeping: %d | Quedas Reais: %u\n",stateToString(_state), _isSleeping, _diag.unexpectedDisconnects);
+  _dbg->printf("Wi-Fi STA   : %s | RSSI: %d dBm | IP: %s | LastReason: %u (%s)\n",wifiOk ? "CONECTADO" : "DESCONECTADO",getSignalQuality(), ip.c_str(),_diag.lastWifiReason, decodeWifiReason(_diag.lastWifiReason));
+  _dbg->printf("MQTT URI    : %s | TLS: %s | ClientID: %s\n",_resolvedUri.c_str(), _cfg.useTls ? "ON" : "OFF", _resolvedClientId.c_str());
+  _dbg->printf("MQTT Status : Started=%d | Connected=%d | SessionPresent=%d | Outbox=%d B\n",_diag.mqttStarted, mqttOk, _diag.sessionPresent, _diag.outboxSize);
+  _dbg->printf("MQTT QoS 1  : LastPubId=%d | LastPubAckId=%d | MsgSeq=0x%04X\n",_diag.lastPubMsgId, _diag.lastPubAckMsgId, _msgSeq);
+  _dbg->printf("MQTT Erros  : Type=%d (%s) | RC=%d (%s) | TLS=0x%X | Errno=%d\n",_diag.lastMqttErrType, decodeMqttErrorType(_diag.lastMqttErrType),_diag.lastConnectReturnCode, decodeMqttConnectCode(_diag.lastConnectReturnCode),_diag.lastTlsErr, _diag.lastSockErrno);
+  _dbg->printf("TCP Seguro  : Open=%d | Sent=%lu | Ack=%lu | Unacked=%lu\n",_diag.tcpOpen,(unsigned long)_diag.tcpSentBytes,(unsigned long)_diag.tcpAckBytes,(unsigned long)_diag.tcpUnackedBytes);
+  _dbg->printf("ESP32 Heap  : %u B livres (Min: %u B) | RTC Boots: %lu\n",_diag.freeHeap, _diag.minFreeHeap, (unsigned long)getRtcBootCount());
+  _dbg->printf("Ultimo Stat : %s\n", statusToString(_diag.lastStatus));
+  _dbg->println(F("------\n"));
+}
+
+const char* LiteWIFI::decodeWifiReason(uint8_t reason)
+{
+  switch (reason) {
+    case 0:   return "OK";
+    case 1:   return "Nao especificado";
+    case 2:   return "AUTH_EXPIRE (sessao expirada no AP)";
+    case 3:   return "AUTH_LEAVE";
+    case 4:   return "ASSOC_EXPIRE";
+    case 5:   return "ASSOC_TOOMANY (AP lotado)";
+    case 6:   return "NOT_AUTHED";
+    case 7:   return "NOT_ASSOCED";
+    case 8:   return "ASSOC_LEAVE";
+    case 15:  return "4WAY_HANDSHAKE_TIMEOUT (senha ou sinal)";
+    case 16:  return "GROUP_KEY_UPDATE_TIMEOUT";
+    case 23:  return "802_1X_AUTH_FAILED";
+    case 200: return "BEACON_TIMEOUT (AP fora de alcance)";
+    case 201: return "NO_AP_FOUND (SSID nao encontrado)";
+    case 202: return "AUTH_FAIL (falha de autenticacao/senha)";
+    case 203: return "ASSOC_FAIL (falha de associacao)";
+    case 204: return "HANDSHAKE_TIMEOUT";
+    case 205: return "CONNECTION_FAIL";
+    default:  return "Codigo 802.11 nao mapeado";
+  }
 }
 
 const char* LiteWIFI::decodeMqttConnectCode(int rc) {
@@ -1336,30 +1625,4 @@ const char* LiteWIFI::stateToString(LiteWIFIState st) {
     case LW_RECOVERING:       return "RECOVERING";
     default:                  return "UNKNOWN";
   }
-}
-
-void LiteWIFI::printLastError(Stream* out) const
-{
-  Stream* s = out ? out : (_dbg ? _dbg : &Serial);
-  if (!s) return;
-
-  s->printf("[LiteWIFI] Status: %s | FSM: %s",
-            statusToString(_diag.lastStatus),
-            stateToString(_state));
-
-  // Exibe detalhes de transporte apenas quando o ultimo status for erro de MQTT ou TCP
-  if (_diag.lastStatus != LW_OK) {
-    if (_diag.lastMqttErrType != 0 || _diag.lastConnectReturnCode != 0) {
-      s->printf(" | MQTT: %s (RC: %s)",
-                decodeMqttErrorType(_diag.lastMqttErrType),
-                decodeMqttConnectCode(_diag.lastConnectReturnCode));
-    }
-    if (_diag.lastTlsErr != 0) {
-      s->printf(" | TLS: 0x%X", _diag.lastTlsErr);
-    }
-    if (_diag.lastSockErrno != 0) {
-      s->printf(" | errno: %d", _diag.lastSockErrno);
-    }
-  }
-  s->println();
 }
