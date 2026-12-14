@@ -199,6 +199,7 @@ public:
   bool publishQoS1(const char* topic, const char* payload, size_t len,bool retain = false, bool skipPreFlight = false);
   bool publishQoS1(const char* topic, const String& payload, bool retain = false, bool skipPreFlight = false);
   bool publishSmart(const char* topic, const String& payload, size_t maxChunkOverride = 0);
+  bool publishOnDemand(const char* topic, const String& payload, bool keepSessionOpen = false, size_t maxChunkOverride = 0);
 
   // camada TCP segura
   bool tcpConnect(const char* host, uint16_t port, uint32_t timeoutMs = 10000UL);
@@ -237,10 +238,13 @@ public:
   static const char* decodeMqttErrorType(int errType);
   static const char* statusToString(LiteWIFIStatus st);
   static const char* stateToString(LiteWIFIState st);
+  static const char* mqttModeToString(LiteWIFIMqttMode mode);
+  static const char* powerModeToString(LiteWIFIPowerMode mode);
 
   // VERIFICACAO DE STATUS ETC pelo usaurio
   LiteWIFIStatus lastStatus() const { return _diag.lastStatus; }
   const char*    lastError()  const { return statusToString(_diag.lastStatus); }
+  uint8_t        lastWifiReason() const { return _diag.lastWifiReason; }
   LiteWIFIState  state()      const { return _state; }
   const char*    stateStr()   const { return stateToString(_state); }
   void           printLastError(Stream* out = nullptr) const;

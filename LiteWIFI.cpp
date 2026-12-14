@@ -1218,6 +1218,12 @@ bool LiteWIFI::publishQoS1(const char* topic, const char* payload, size_t len, b
     return false;
   }
 
+  bool localBoost = false;
+  if (_cfg.boostPowerOnTx && !_powerBoostActive && _cfg.powerMode != LW_POWER_PERFORMANCE) {
+    setPowerBoost(true);
+    localBoost = true;
+  }
+
   // Limpa ring buffer de PUBACK antes da chamada (evita race condition Core 0 / Core 1)
   clearPubAckRing();
   xEventGroupClearBits(_mqttEvents, EVT_MQTT_PUBACK | EVT_MQTT_ERROR | EVT_MQTT_DISCONNECTED);
@@ -1748,6 +1754,7 @@ bool LiteWIFI::recoverConnection()
 
   if (_isSleeping) return false;
 
+  bool needMqtt = (_cfg.mqttMode == LW_MQTT_PERSISTENT);
   _failCount++;
   g_wifiRtcState.failCount = _failCount;
 
