@@ -39,8 +39,34 @@ void configWifi() {
     cfg.destroyMqttOnIdle    = true;                // Libera task/RAM do ESP-MQTT em idle
     cfg.mqttIdleTimeoutMs    = 0;                   // 0 = fecha imediato (ou ex: 15000 p/ rajadas LoRa)
     cfg.cleanSession         = true;                // Gateway so publica (nao faz subscribe)
+    cfg.enableNtp            = true;
+    cfg.ntpTzInfo            = "BRT3";
+    cfg.timestampFormat      = "%Y-%m-%dT%H:%M:%S-03:00";
+    cfg.ntpServer1            = "time.google.com";
+    cfg.ntpServer2            = "a.st1.ntp.br";
+    cfg.ntpServer3            = "pool.ntp.org";
     wifi.setDebug(true);
     wifi.begin(cfg);
+}
+/*********************************************************************************************/
+String injectTimestamp(const String& rawJson, const String& ts)
+{
+    if (ts.isEmpty()) return rawJson;
+
+    String out = rawJson;
+    out.trim();
+
+    if (out.endsWith("}")) {
+        out.remove(out.length() - 1);
+        out.trim();
+        if (!out.endsWith("{")) {
+            out += ",";
+        }
+        out += "\"timestamp\":\"";
+        out += ts;
+        out += "\"}";
+    }
+    return out;
 }
 /*********************************************************************************************/
 void setup()
@@ -68,22 +94,31 @@ void loop()
   // OBS: substituir por logica de gateway, e.g: recebeu pacote LoRa, então publicar (bool)
   if ((uint32_t)(now - lastPublishMs) >= PUBLISH_INTERVAL_MS)
   {
-    Serial.println("[APP] Tentativa de publicação.");
+        Serial.println("[APP] Tentativa de publicacao.");
+        lastPublishMs = now;
 
-    lastPublishMs = now;
+        // Caso o boot tenha ocorrido offline, tenta sincronizar o NTP antes de montar o JSON
+        if (!wifi.isTimeSynced() && wifi.isNetReady()) {
+            wifi.syncTime(2000UL);
+        }
 
-    // gera json aleatorio para testar pub
-    String json = "{\"id\":\"E01\",\"sens\":{\"temp_C\":23.5,\"umidade_perc\":62}}";
-    String criptografado = crypto.encryptString(json);
+        // JSON bruto simulando um pacote LoRa recebido
+        String rawJson = "{\"id\":\"E01\",\"sens\":{\"temp_C\":23.5,\"umidade_perc\":62}}";
 
-    // Publica com QoS 1 + frag automatica
-    if (!wifi.publishOnDemand(MQTT_TOPIC, criptografado)) {
-        Serial.println("[APP] Erro de publicação MQTT.");
-        wifi.printLastError();
-    } else {
-        Serial.println("[APP] Publicacao OK (QoS 1)");
-    }
+        // Obtem timestamp do RTC sincronizado via NTP e injeta no JSON
+        String ts          = wifi.getTimestamp();
+        String payloadJson = injectTimestamp(rawJson, ts);
 
-    Serial.printf("[WIFI] Timestamp: %s\n", wifi.getTimestamp().c_str());
+        Serial.printf("[APP] Payload JSON: %s\n", payloadJson.c_str());
+
+        String criptografado = crypto.encryptString(payloadJson);
+
+        // Publica com QoS 1 + fragmentacao automatica
+        if (!wifi.publishOnDemand(MQTT_TOPIC, criptografado)) {
+            Serial.println("[APP] Erro de publicacao MQTT.");
+            wifi.printLastError();
+        } else {
+            Serial.println("[APP] Publicacao OK (QoS 1)");
+        }
   }
 }

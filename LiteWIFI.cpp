@@ -573,6 +573,12 @@ bool LiteWIFI::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   _wifiDropDuringConnect = false;
   _connectDropReason     = 0;
 
+  bool localBoost = false;
+  if (_cfg.boostPowerOnTx && !_powerBoostActive && _cfg.powerMode != LW_POWER_PERFORMANCE) {
+    setPowerBoost(true);
+    localBoost = true;
+  }
+
   startWifiAssociation();
 
   //WiFi.begin(_cfg.ssid, _cfg.password);
@@ -598,6 +604,8 @@ bool LiteWIFI::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
       setState(LW_NET_READY);
       if(_cfg.enableNtp && !_ntpConfigured) syncTime(0);
 
+      if (localBoost) setPowerBoost(false);
+
       return true;
     }
     // Se o AP derrubou o handshake:
@@ -616,10 +624,10 @@ bool LiteWIFI::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
           logf("[LiteWIFI] Retentando associacao Wi-Fi (%u/%u) apos reason=%u (%s)...\n",retryCount, maxRetries, reason, decodeWifiReason(reason));
 
           // pausa para o AP descartar a sessao anterior antes da nova tentativa
-          safeDelay(600);
+          safeDelay(800UL * retryCount);
           _expectingWifiDrop = true;
           WiFi.disconnect(false, false);
-          safeDelay(150);
+          safeDelay(300);
           _expectingWifiDrop = false;
 
           //WiFi.begin(_cfg.ssid, _cfg.password);
@@ -638,6 +646,8 @@ bool LiteWIFI::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
   _diag.lastStatus = LW_ERR_WIFI_NOT_CONNECTED;
   
   setState(LW_NET_DISCONNECTED);
+  if (localBoost) setPowerBoost(false);
+  
   return false;
 }
 
@@ -1823,22 +1833,42 @@ bool LiteWIFI::syncTime(uint32_t waitMs)
 {
   if (!isNetReady()) return false;
 
-  if (!_ntpConfigured) {
-    configTzTime(_cfg.ntpTzInfo, _cfg.ntpServer1, _cfg.ntpServer2, _cfg.ntpServer3);
-    _ntpConfigured = true;
-    logf("[LiteWIFI] [NTP] Cliente iniciado (TZ=%s).\n", _cfg.ntpTzInfo);
+  if (isTimeSynced()) {
+    _diag.timeSynced = true;
+    return true;
   }
 
-  if (isTimeSynced() || waitMs == 0) {
-    _diag.timeSynced = isTimeSynced();
-    return _diag.timeSynced;
+  if(waitMs == 0) {
+    if (!_ntpConfigured) {
+      configTzTime(_cfg.ntpTzInfo, _cfg.ntpServer1, _cfg.ntpServer2, _cfg.ntpServer3);
+      _ntpConfigured = true;
+      logf("[LiteWIFI] [NTP] Cliente iniciado (TZ=%s).\n", _cfg.ntpTzInfo);
+    }
+    _diag.timeSynced = false;
+    return false;
   }
 
   bool localBoost = false;
   if (_cfg.boostPowerOnTx && !_powerBoostActive && _cfg.powerMode != LW_POWER_PERFORMANCE) {
     setPowerBoost(true);
     localBoost = true;
+    vTaskDelay(pdMS_TO_TICKS(50)); // Garante radio acordado antes do envio UDP
   }
+
+  // força novo disparo SNTP
+  static uint8_t serverOffset = 0;
+  const char* pool[3] = {
+    (_cfg.ntpServer1 && _cfg.ntpServer1[0]) ? _cfg.ntpServer1 : "a.st1.ntp.br",
+    (_cfg.ntpServer2 && _cfg.ntpServer2[0]) ? _cfg.ntpServer2 : "time.google.com",
+    (_cfg.ntpServer3 && _cfg.ntpServer3[0]) ? _cfg.ntpServer3 : "pool.ntp.org"
+  };
+  const char* s1 = pool[serverOffset % 3];
+  const char* s2 = pool[(serverOffset + 1) % 3];
+  const char* s3 = pool[(serverOffset + 2) % 3];
+
+  configTzTime(_cfg.ntpTzInfo, s1, s2, s3);
+  _ntpConfigured = true;
+  logf("[LiteWIFI] [NTP] Sincronizando via %s (TZ=%s)...\n", s1, _cfg.ntpTzInfo);
 
   uint32_t start = millis();
   while ((uint32_t)(millis() - start) < waitMs) {
@@ -1851,8 +1881,10 @@ bool LiteWIFI::syncTime(uint32_t waitMs)
 
   _diag.timeSynced = isTimeSynced();
   if (_diag.timeSynced) {
+    serverOffset = 0;
     logf("[LiteWIFI] [NTP] Relogio sincronizado: %s\n", getTimestamp().c_str());
   } else {
+    serverOffset = (serverOffset + 1) % 3;
     logf("[LiteWIFI] [NTP] Aguardando resposta em segundo plano.\n");
   }
   return _diag.timeSynced;
@@ -1903,6 +1935,7 @@ void LiteWIFI::printLastError(Stream* out) const
 void LiteWIFI::printDiagnostics()
 {
   if (!_dbg) return;
+  _dbg->flush();
 
   // Preserva lastStatus
   LiteWIFIStatus savedStatus = _diag.lastStatus;

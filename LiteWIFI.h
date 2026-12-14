@@ -86,7 +86,7 @@ struct LiteWIFIConfig
   LiteWIFIMqttMode  mqttMode             = LW_MQTT_PERSISTENT;
   LiteWIFIPowerMode powerMode            = LW_POWER_BALANCED;
   uint16_t          wifiListenInterval   = 5;        // Beacons em MAX_MODEM
-  int8_t            wifiTxPowerDbm       = 0;        // 0 = auto conforme powerMode; ou 2..20 dBm fixo
+  int8_t            wifiTxPowerDbm       = 19.5f;        // 0 = auto conforme powerMode; ou 2..20 dBm fixo
   bool              boostPowerOnTx       = true;     // sai do modem-sleep durante handshake/publish
   bool              destroyMqttOnIdle    = true;     // ON_DEMAND, encerra task ESP-MQTT ao desconectar
   uint32_t          mqttIdleTimeoutMs    = 0;        // ON_DEMAND: 0 = fecha imediato; >0 = fecha apos ociosidade
