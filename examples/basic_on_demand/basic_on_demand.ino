@@ -28,8 +28,8 @@ LiteWIFI wifi;
 void configWifi() {
     // configuracao ideal para Gateway de baixo consumo:
     LiteWIFIConfig cfg;
-    cfg.ssid                 = "SEU_SSID";
-    cfg.password             = "SUA_SENHA";
+    cfg.ssid                 = WIFI_SSID;
+    cfg.password             = WIFI_PASS;
     cfg.mqttHost             = "broker.hivemq.com";
     cfg.mqttPort             = 1883;
     cfg.mqttMode             = LW_MQTT_ON_DEMAND;   // update() mantem so o Wi-Fi
@@ -43,10 +43,16 @@ void configWifi() {
     wifi.begin(cfg);
 }
 /*********************************************************************************************/
-void setup() {
+void setup()
+{
   Serial.begin(115200);
   delay(500);
-  wifi.connectNetwork();
+
+  configWifi();               // Inicializa config, debug e radio STA
+
+  if (wifi.connectNetwork()) {
+    wifi.syncTime(4000);      // aguarda sincronizacao inicial do NTP
+  }
   Serial.println();
 }
 
@@ -62,6 +68,8 @@ void loop()
   // OBS: substituir por logica de gateway, e.g: recebeu pacote LoRa, então publicar (bool)
   if ((uint32_t)(now - lastPublishMs) >= PUBLISH_INTERVAL_MS)
   {
+    Serial.println("[APP] Tentativa de publicação.");
+
     lastPublishMs = now;
 
     // gera json aleatorio para testar pub
@@ -70,9 +78,12 @@ void loop()
 
     // Publica com QoS 1 + frag automatica
     if (!wifi.publishOnDemand(MQTT_TOPIC, criptografado)) {
+        Serial.println("[APP] Erro de publicação MQTT.");
         wifi.printLastError();
     } else {
         Serial.println("[APP] Publicacao OK (QoS 1)");
     }
+
+    Serial.printf("[WIFI] Timestamp: %s\n", wifi.getTimestamp().c_str());
   }
 }

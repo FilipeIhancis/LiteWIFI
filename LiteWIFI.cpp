@@ -1925,7 +1925,7 @@ void LiteWIFI::printDiagnostics()
   _dbg->printf("MQTT Erros  : Type=%d (%s) | RC=%d (%s) | TLS=0x%X | Errno=%d\n",_diag.lastMqttErrType, decodeMqttErrorType(_diag.lastMqttErrType),_diag.lastConnectReturnCode, decodeMqttConnectCode(_diag.lastConnectReturnCode),_diag.lastTlsErr, _diag.lastSockErrno);
   _dbg->printf("TCP Seguro  : Open=%d | Sent=%lu | Ack=%lu | Unacked=%lu\n",_diag.tcpOpen,(unsigned long)_diag.tcpSentBytes,(unsigned long)_diag.tcpAckBytes,(unsigned long)_diag.tcpUnackedBytes);
   _dbg->printf("ESP32 Heap  : %u B livres (Min: %u B) | RTC Boots: %lu\n",_diag.freeHeap, _diag.minFreeHeap, (unsigned long)getRtcBootCount());
-  _dbg->printf("NTP/RTC: Synced = %d | Hora = %s", isTimeSynced() , getTimestamp() );
+  _dbg->printf("NTP/RTC     : Synced=%d | Hora=%s\n", isTimeSynced(), getTimestamp().c_str());
   _dbg->printf("Ultimo Stat : %s\n", statusToString(_diag.lastStatus));
   _dbg->println(F("------\n"));
 }
