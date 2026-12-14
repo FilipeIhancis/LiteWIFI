@@ -596,6 +596,8 @@ bool LiteWIFI::connectNetwork(uint32_t netTimeoutMs, bool forceReconnect)
       logf("[LiteWIFI] Wi-Fi conectado | IP=%s | RSSI=%d dBm\n",_diag.localIP, rssi);
 
       setState(LW_NET_READY);
+      if(_cfg.enableNtp && !_ntpConfigured) syncTime(0);
+
       return true;
     }
     // Se o AP derrubou o handshake:
@@ -715,8 +717,6 @@ uint32_t LiteWIFI::getRtcBootCount() const {
 
 void LiteWIFI::update()
 {
-  // responsavel pelo mon nao bloqueante da bib
-    
   // nao realiza acoes caso esteja em sleep do radio ou nao init
   if (_isSleeping) return;
   if (_state == LW_UNINITIALIZED && !_cfg.autoRecoverInUpdate) return;
@@ -724,7 +724,8 @@ void LiteWIFI::update()
   uint32_t now = millis();
 
   // acompanha reconexao wifi assincrona (nao bloqueia loop e recepcoes de outras tecnologias)
-  if (_asyncWifiConnecting) {
+  if (_asyncWifiConnecting)
+  {
     if (checkWiFi() && checkIP()) {
       _asyncWifiConnecting     = false;
       _wifiConnecting          = false;
@@ -742,9 +743,10 @@ void LiteWIFI::update()
       setState(isMqttReallyConnected() ? LW_MQTT_READY : LW_NET_READY);
 
       // modo persistente: libera proximo ciclo para conectar MQTT sem esperar backoff
-      if (_cfg.mqttMode == LW_MQTT_PERSISTENT) {
-        _lastRecoveryTryMs = now - _recoveryBackoffMs;
-      }
+      if (_cfg.mqttMode == LW_MQTT_PERSISTENT) _lastRecoveryTryMs = now - _recoveryBackoffMs;
+
+      // config rtc
+      if(_cfg.enableNtp && !_ntpConfigured && isNetReady()) syncTime(0);
       return;
     }
 
@@ -1750,7 +1752,7 @@ LiteWIFIStatus LiteWIFI::preFlightCheck(bool checkMqtt, bool checkRawTcp)
 
 bool LiteWIFI::recoverConnection()
 {
-    // reconexao n bloqueante
+  // reconexao n bloqueante
 
   if (_isSleeping) return false;
 
@@ -1811,6 +1813,68 @@ bool LiteWIFI::recoverConnection()
   return needMqtt ? (netOk && mqttConnect()) : netOk;
 }
 
+bool LiteWIFI::isTimeSynced() const {
+  time_t now = 0;
+  time(&now);
+  return (now >= MIN_VALID_EPOCH);
+}
+
+bool LiteWIFI::syncTime(uint32_t waitMs)
+{
+  if (!isNetReady()) return false;
+
+  if (!_ntpConfigured) {
+    configTzTime(_cfg.ntpTzInfo, _cfg.ntpServer1, _cfg.ntpServer2, _cfg.ntpServer3);
+    _ntpConfigured = true;
+    logf("[LiteWIFI] [NTP] Cliente iniciado (TZ=%s).\n", _cfg.ntpTzInfo);
+  }
+
+  if (isTimeSynced() || waitMs == 0) {
+    _diag.timeSynced = isTimeSynced();
+    return _diag.timeSynced;
+  }
+
+  bool localBoost = false;
+  if (_cfg.boostPowerOnTx && !_powerBoostActive && _cfg.powerMode != LW_POWER_PERFORMANCE) {
+    setPowerBoost(true);
+    localBoost = true;
+  }
+
+  uint32_t start = millis();
+  while ((uint32_t)(millis() - start) < waitMs) {
+    if (_wdtCb) _wdtCb();
+    if (isTimeSynced()) break;
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+
+  if (localBoost) setPowerBoost(false);
+
+  _diag.timeSynced = isTimeSynced();
+  if (_diag.timeSynced) {
+    logf("[LiteWIFI] [NTP] Relogio sincronizado: %s\n", getTimestamp().c_str());
+  } else {
+    logf("[LiteWIFI] [NTP] Aguardando resposta em segundo plano.\n");
+  }
+  return _diag.timeSynced;
+}
+
+String LiteWIFI::getTimestamp(const char* fmtOverride)
+{
+  time_t now = 0;
+  time(&now);
+  if (now < MIN_VALID_EPOCH) {
+    _diag.timeSynced = false;
+    return "";
+  }
+  _diag.timeSynced = true;
+  struct tm tmInfo;
+  localtime_r(&now, &tmInfo);
+
+  const char* fmt = (fmtOverride && fmtOverride[0] != '\0') ? fmtOverride : _cfg.timestampFormat;
+  char buf[32];
+  return (strftime(buf, sizeof(buf), fmt, &tmInfo) > 0) ? String(buf) : String("");
+}
+
 void LiteWIFI::printLastError(Stream* out) const
 {
   Stream* s = out ? out : (_dbg ? _dbg : &Serial);
@@ -1861,6 +1925,7 @@ void LiteWIFI::printDiagnostics()
   _dbg->printf("MQTT Erros  : Type=%d (%s) | RC=%d (%s) | TLS=0x%X | Errno=%d\n",_diag.lastMqttErrType, decodeMqttErrorType(_diag.lastMqttErrType),_diag.lastConnectReturnCode, decodeMqttConnectCode(_diag.lastConnectReturnCode),_diag.lastTlsErr, _diag.lastSockErrno);
   _dbg->printf("TCP Seguro  : Open=%d | Sent=%lu | Ack=%lu | Unacked=%lu\n",_diag.tcpOpen,(unsigned long)_diag.tcpSentBytes,(unsigned long)_diag.tcpAckBytes,(unsigned long)_diag.tcpUnackedBytes);
   _dbg->printf("ESP32 Heap  : %u B livres (Min: %u B) | RTC Boots: %lu\n",_diag.freeHeap, _diag.minFreeHeap, (unsigned long)getRtcBootCount());
+  _dbg->printf("NTP/RTC: Synced = %d | Hora = %s", isTimeSynced() , getTimestamp() );
   _dbg->printf("Ultimo Stat : %s\n", statusToString(_diag.lastStatus));
   _dbg->println(F("------\n"));
 }

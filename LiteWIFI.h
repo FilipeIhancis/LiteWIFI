@@ -119,47 +119,59 @@ struct LiteWIFIConfig
 
   // fragmentacao de aplicacao
   size_t      maxChunkSize          = 1200;
+
+  // Relogio NTP (RTC interno ESP32)
+  bool        enableNtp        = true;
+  const char* ntpTzInfo        = "BRT3";
+  const char* ntpServer1       = "a.st1.ntp.br";
+  const char* ntpServer2       = "b.st1.ntp.br";
+  const char* ntpServer3       = "pool.ntp.org";
+  const char* timestampFormat  = "%Y-%m-%d %H:%M:%S";
 };
 
 // estrutura de telemetria e auditoria interna sem alocacao dinamica
-struct LiteWIFIDiag {
+struct LiteWIFIDiag
+{
   LiteWIFIState  state                 = LiteWIFIState::LW_UNINITIALIZED;
-  bool           wifiConnected         = false;
-  bool           hasConnectedOnce      = false;
-  int            rssi                  = -127;
-  char           localIP[16]           = "0.0.0.0";
-  bool           mqttStarted           = false;
-  bool           mqttConnected         = false;
-  bool           sessionPresent        = false;
-  uint16_t       unexpectedDisconnects = 0;
-  uint8_t        lastWifiReason        = 0;
+
+  bool      wifiConnected         = false;
+  bool      hasConnectedOnce      = false;
+  int       rssi                  = -127;
+  char      localIP[16]           = "0.0.0.0";
+  bool      mqttStarted           = false;
+  bool      mqttConnected         = false;
+  bool      sessionPresent        = false;
+  uint16_t  unexpectedDisconnects = 0;
+  uint8_t   lastWifiReason        = 0;
 
   // Auditoria MQTT QoS 1
-  int            lastPubMsgId          = -1;
-  int            lastPubAckMsgId       = -1;
-  int            outboxSize            = 0;
-  int            lastMqttErrType       = 0;
-  int            lastConnectReturnCode = 0;
-  int            lastTlsErr            = 0;
-  int            lastSockErrno         = 0;
+  int lastPubMsgId          = -1;
+  int lastPubAckMsgId       = -1;
+  int outboxSize            = 0;
+  int lastMqttErrType       = 0;
+  int lastConnectReturnCode = 0;
+  int lastTlsErr            = 0;
+  int lastSockErrno         = 0;
 
   // Auditoria TCP bruto seguro
-  bool           tcpOpen               = false;
-  uint32_t       tcpSentBytes          = 0;
-  uint32_t       tcpAckBytes           = 0;
-  uint32_t       tcpUnackedBytes       = 0;
+  bool      tcpOpen         = false;
+  uint32_t  tcpSentBytes    = 0;
+  uint32_t  tcpAckBytes     = 0;
+  uint32_t  tcpUnackedBytes = 0;
 
   // Memoria e energia ESP32
-  uint32_t       freeHeap              = 0;
-  uint32_t       minFreeHeap           = 0;
-  bool           powerBoostActive      = false;
+  uint32_t  freeHeap          = 0;
+  uint32_t  minFreeHeap       = 0;
+  bool      powerBoostActive  = false;
+
+  bool timeSynced = false;
 
   LiteWIFIStatus lastStatus            = LiteWIFIStatus::LW_OK;
 };
 
 using WdtFeedCallback = void (*)();
 
-// Classe principal
+
 class LiteWIFI
 {
 public:
@@ -249,6 +261,11 @@ public:
   const char*    stateStr()   const { return stateToString(_state); }
   void           printLastError(Stream* out = nullptr) const;
 
+  // Relogio NTP / RTC interno
+  bool   syncTime(uint32_t waitMs = 4000UL);
+  bool   isTimeSynced() const;
+  String getTimestamp(const char* fmtOverride = nullptr);
+
 private:
 
   // EventGroup do FreeRTOS para sinc segura com a task ESP-MQTT
@@ -256,6 +273,9 @@ private:
   static constexpr EventBits_t EVT_MQTT_DISCONNECTED = (1 << 1);
   static constexpr EventBits_t EVT_MQTT_PUBACK       = (1 << 2);
   static constexpr EventBits_t EVT_MQTT_ERROR        = (1 << 3);
+  static constexpr time_t MIN_VALID_EPOCH = 1704067200L; // 2024-01-01 UTC
+  
+  bool _ntpConfigured = false;
 
   static constexpr uint8_t PUBACK_RING_SIZE = 4;
 
