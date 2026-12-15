@@ -85,11 +85,12 @@ struct LiteWIFIConfig
   // modo de sessao mqtt e gestao de energia
   LiteWIFIMqttMode  mqttMode             = LW_MQTT_PERSISTENT;
   LiteWIFIPowerMode powerMode            = LW_POWER_BALANCED;
-  uint16_t          wifiListenInterval   = 5;        // Beacons em MAX_MODEM
-  int8_t            wifiTxPowerDbm       = 19.5f;        // 0 = auto conforme powerMode; ou 2..20 dBm fixo
-  bool              boostPowerOnTx       = true;     // sai do modem-sleep durante handshake/publish
-  bool              destroyMqttOnIdle    = true;     // ON_DEMAND, encerra task ESP-MQTT ao desconectar
-  uint32_t          mqttIdleTimeoutMs    = 0;        // ON_DEMAND: 0 = fecha imediato; >0 = fecha apos ociosidade
+
+  uint16_t  wifiListenInterval   = 5;        // Beacons em MAX_MODEM
+  int8_t    wifiTxPowerDbm       = 19.5f;    // 0 = auto conforme powerMode; ou 2..20 dBm fixo
+  bool      boostPowerOnTx       = true;     // sai do modem-sleep durante handshake/publish
+  bool      destroyMqttOnIdle    = true;     // ON_DEMAND, encerra task ESP-MQTT ao desconectar
+  uint32_t  mqttIdleTimeoutMs    = 0;        // ON_DEMAND: 0 = fecha imediato; >0 = fecha apos ociosidade
 
   const char* mqttHost             = "broker.hivemq.com";       // host broker mqtt (dominio)
   uint16_t    mqttPort             = 1883;                      // obs: porta padrao mqtt sem SSL/TLS
@@ -101,10 +102,10 @@ struct LiteWIFIConfig
   uint32_t    networkTimeoutMs     = 10000UL;  // timeout de operacoes de socket do ESP-MQTT
   bool        cleanSession         = false;    // mantem sessao persistente (checar LiteGSM, é equivalente)
 
-  uint16_t    mqttBufferSize       = 4096;
-  uint16_t    mqttTaskStack        = 6144;
-  uint8_t     mqttTaskPrio         = 5;
-  size_t      maxOutboxBytes       = 8192;
+  uint16_t  mqttBufferSize  = 4096;
+  uint16_t  mqttTaskStack   = 6144;
+  uint8_t   mqttTaskPrio    = 5;
+  size_t    maxOutboxBytes  = 8192;
 
   // Suporte SSL/TLS (DESATIVADO NO LITEGSM POR PADRAO)
   bool        useTls                  = false;      // por padrao nao vamos utilizar TLS (usar ESPEncrypttt)
@@ -114,11 +115,11 @@ struct LiteWIFIConfig
   bool        skipCertCommonNameCheck = false;
 
   // Estabilidade e monitoramento no update()
-  uint32_t    healthCheckIntervalMs = 30000UL;
-  bool        autoRecoverInUpdate   = true;
+  uint32_t  healthCheckIntervalMs = 30000UL;
+  bool      autoRecoverInUpdate   = true;
 
   // fragmentacao de aplicacao
-  size_t      maxChunkSize          = 1200;
+  size_t maxChunkSize = 1200;
 
   // Relogio NTP (RTC interno ESP32)
   bool        enableNtp        = true;

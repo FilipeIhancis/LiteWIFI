@@ -34,7 +34,7 @@ LiteWIFI::LiteWIFI() {
 
 LiteWIFI::~LiteWIFI()
 {
-    tcpDisconnect();    // desconecta caso esteja firmado socket
+    tcpDisconnect();        // desconecta caso esteja firmado socket
     destroyMqttClient();    // remove client interno
 
     if (_wifiEvtBound) {
@@ -118,6 +118,7 @@ void LiteWIFI::applyWifiPowerProfile(bool boostTx)
 
   // define pot maxima de transmissao
   int8_t txQdbm = 78; // ~19.5 dBm (padrao esp32)
+
   if (_cfg.wifiTxPowerDbm >= 2 && _cfg.wifiTxPowerDbm <= 20) {
     txQdbm = (int8_t)(_cfg.wifiTxPowerDbm * 4);
   } else if (!boostTx) {
@@ -280,7 +281,8 @@ void LiteWIFI::onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
 {
   switch (event)
   {
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+    {
       IPAddress ip(info.got_ip.ip_info.ip.addr);
       char ipBuf[16];
       snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
@@ -297,8 +299,8 @@ void LiteWIFI::onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
       if (_state != LW_MQTT_READY && !_isSleeping)  setState(LW_NET_READY);
       break;
     }
-
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+    {
       uint8_t reason = info.wifi_sta_disconnected.reason;
       _diag.wifiConnected  = false;
       _diag.lastWifiReason = reason;
@@ -425,7 +427,8 @@ void LiteWIFI::handleMqttEvent(esp_mqtt_event_handle_t event)
       break;
 
     case MQTT_EVENT_ERROR:
-      if (event->error_handle) {
+      if (event->error_handle)
+      {
         _diag.lastMqttErrType       = (int)event->error_handle->error_type;
         _diag.lastConnectReturnCode = (int)event->error_handle->connect_return_code;
         _diag.lastTlsErr            = (int)event->error_handle->esp_tls_last_esp_err;
